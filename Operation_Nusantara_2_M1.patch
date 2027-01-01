@@ -1,0 +1,503 @@
+--- a/src/engine/Pathfinding.ts
++++ b/src/engine/Pathfinding.ts
+@@ -29,6 +29,68 @@
+   KLANG_RIVER: Infinity,
+ };
+ 
++/** Small binary min-heap. A* can push improved entries instead of scanning its open list. */
++class NodeMinHeap {
++  private readonly items: GridNode[] = [];
++
++  public get size(): number {
++    return this.items.length;
++  }
++
++  private hasHigherPriority(a: GridNode, b: GridNode): boolean {
++    if (a.f !== b.f) return a.f < b.f;
++    if (a.h !== b.h) return a.h < b.h;
++    return a.g < b.g;
++  }
++
++  public push(node: GridNode): void {
++    this.items.push(node);
++    let index = this.items.length - 1;
++
++    while (index > 0) {
++      const parentIndex = Math.floor((index - 1) / 2);
++      const parent = this.items[parentIndex];
++      const current = this.items[index];
++      if (!this.hasHigherPriority(current, parent)) break;
++      this.items[parentIndex] = current;
++      this.items[index] = parent;
++      index = parentIndex;
++    }
++  }
++
++  public pop(): GridNode | undefined {
++    if (this.items.length === 0) return undefined;
++    const first = this.items[0];
++    const last = this.items.pop()!;
++
++    if (this.items.length > 0) {
++      this.items[0] = last;
++      let index = 0;
++
++      while (true) {
++        const left = index * 2 + 1;
++        const right = left + 1;
++        let smallest = index;
++
++        if (left < this.items.length && this.hasHigherPriority(this.items[left], this.items[smallest])) {
++          smallest = left;
++        }
++        if (right < this.items.length && this.hasHigherPriority(this.items[right], this.items[smallest])) {
++          smallest = right;
++        }
++        if (smallest === index) break;
++
++        const current = this.items[index];
++        this.items[index] = this.items[smallest];
++        this.items[smallest] = current;
++        index = smallest;
++      }
++    }
++
++    return first;
++  }
++}
++
+ export class MultiTerrainPathfinder {
+   constructor(
+     private width: number,
+@@ -38,11 +100,13 @@
+   ) {}
+ 
+   public isWalkable(gx: number, gy: number, domain: MovementDomain): boolean {
++    if (!Number.isInteger(gx) || !Number.isInteger(gy)) return false;
+     if (gx < 0 || gy < 0 || gx >= this.width || gy >= this.height) return false;
+     if (domain === 'AIR') return true;
+-    if (this.occupiedGrid[gy][gx]) return false;
+-
+-    const terrain = this.terrainGrid[gy][gx];
++    if (this.occupiedGrid[gy]?.[gx]) return false;
++
++    const terrain = this.terrainGrid[gy]?.[gx];
++    if (!terrain) return false;
+     if (terrain === 'KLANG_RIVER') return domain === 'AMPHIBIOUS';
+     return true;
+   }
+@@ -51,118 +115,144 @@
+     const base = isDiagonal ? Math.SQRT2 : 1.0;
+     if (domain === 'AIR') return base;
+     const terrain = this.terrainGrid[gy][gx];
+-    const multiplier = terrain === 'KLANG_RIVER' && domain === 'AMPHIBIOUS' ? 1.15 : TERRAIN_COST[terrain];
++    const multiplier = terrain === 'KLANG_RIVER' && domain === 'AMPHIBIOUS'
++      ? 1.15
++      : TERRAIN_COST[terrain];
+     return base * multiplier;
+   }
+ 
+-  private heuristic(ax: number, ay: number, bx: number, by: number): number {
++  /** Octile distance scaled by the cheapest possible terrain cost, keeping A* admissible. */
++  private heuristic(ax: number, ay: number, bx: number, by: number, domain: MovementDomain): number {
+     const dx = Math.abs(ax - bx);
+     const dy = Math.abs(ay - by);
+-    return dx + dy + (Math.SQRT2 - 2) * Math.min(dx, dy);
++    const octile = dx + dy + (Math.SQRT2 - 2) * Math.min(dx, dy);
++    return octile * (domain === 'AIR' ? 1 : 0.72);
+   }
+ 
+   public findPath(
+     start: { gx: number; gy: number },
+-    goal: { gx: number; gy: number },
++    requestedGoal: { gx: number; gy: number },
+     domain: MovementDomain
+   ): { gx: number; gy: number }[] {
++    if (!this.isWalkable(start.gx, start.gy, domain)) return [];
++
++    let goal = requestedGoal;
+     if (!this.isWalkable(goal.gx, goal.gy, domain)) {
+-      goal = this.findNearestWalkableTile(goal.gx, goal.gy, domain);
+-    }
+-
+-    const open: GridNode[] = [];
+-    const closed = new Set<string>();
++      const nearest = this.findNearestWalkableTile(goal.gx, goal.gy, domain);
++      if (!nearest) return [];
++      goal = nearest;
++    }
++
++    if (start.gx === goal.gx && start.gy === goal.gy) return [];
++
++    const open = new NodeMinHeap();
++    const bestCost = new Map<number, number>();
++    const cellKey = (gx: number, gy: number) => gy * this.width + gx;
++
+     const startNode: GridNode = {
+       gx: start.gx,
+       gy: start.gy,
+       g: 0,
+-      h: this.heuristic(start.gx, start.gy, goal.gx, goal.gy),
++      h: this.heuristic(start.gx, start.gy, goal.gx, goal.gy, domain),
+       f: 0,
+       parent: null,
+     };
+     startNode.f = startNode.h;
+     open.push(startNode);
+-
+-    const DIRS = [
++    bestCost.set(cellKey(start.gx, start.gy), 0);
++
++    const DIRS: ReadonlyArray<readonly [number, number]> = [
+       [0, -1], [1, 0], [0, 1], [-1, 0],
+       [1, -1], [1, 1], [-1, 1], [-1, -1],
+     ];
+ 
+-    while (open.length > 0) {
+-      open.sort((a, b) => a.f - b.f);
+-      const current = open.shift()!;
+-      const key = `${current.gx},${current.gy}`;
++    while (open.size > 0) {
++      const current = open.pop();
++      if (!current) break;
++
++      const currentKey = cellKey(current.gx, current.gy);
++      const recordedCost = bestCost.get(currentKey);
++      // Ignore stale heap entries that were superseded by a cheaper route.
++      if (recordedCost === undefined || current.g > recordedCost + 1e-9) continue;
+ 
+       if (current.gx === goal.gx && current.gy === goal.gy) {
+-        const path: { gx: number; gy: number }[] = [];
+-        let curr: GridNode | null = current;
+-        while (curr && curr.parent) {
+-          path.unshift({ gx: curr.gx, gy: curr.gy });
+-          curr = curr.parent;
+-        }
+-        return path;
+-      }
+-
+-      closed.add(key);
++        const reversedPath: { gx: number; gy: number }[] = [];
++        let node: GridNode | null = current;
++        while (node && node.parent) {
++          reversedPath.push({ gx: node.gx, gy: node.gy });
++          node = node.parent;
++        }
++        return reversedPath.reverse();
++      }
+ 
+       for (const [dx, dy] of DIRS) {
+         const nx = current.gx + dx;
+         const ny = current.gy + dy;
+-        if (closed.has(`${nx},${ny}`)) continue;
+         if (!this.isWalkable(nx, ny, domain)) continue;
+ 
+         const isDiagonal = dx !== 0 && dy !== 0;
+-        if (isDiagonal) {
+-          if (
+-            !this.isWalkable(current.gx + dx, current.gy, domain) ||
+-            !this.isWalkable(current.gx, current.gy + dy, domain)
+-          ) {
+-            continue;
+-          }
++        if (isDiagonal && (
++          !this.isWalkable(current.gx + dx, current.gy, domain) ||
++          !this.isWalkable(current.gx, current.gy + dy, domain)
++        )) {
++          continue;
+         }
+ 
+         const tentativeG = current.g + this.getStepCost(nx, ny, domain, isDiagonal);
+-        const existing = open.find((n) => n.gx === nx && n.gy === ny);
+-
+-        if (!existing) {
+-          const h = this.heuristic(nx, ny, goal.gx, goal.gy);
+-          open.push({ gx: nx, gy: ny, g: tentativeG, h, f: tentativeG + h, parent: current });
+-        } else if (tentativeG < existing.g) {
+-          existing.g = tentativeG;
+-          existing.f = tentativeG + existing.h;
+-          existing.parent = current;
+-        }
+-      }
+-    }
++        const nextKey = cellKey(nx, ny);
++        const previousBest = bestCost.get(nextKey);
++        if (previousBest !== undefined && tentativeG >= previousBest - 1e-9) continue;
++
++        bestCost.set(nextKey, tentativeG);
++        const h = this.heuristic(nx, ny, goal.gx, goal.gy, domain);
++        open.push({
++          gx: nx,
++          gy: ny,
++          g: tentativeG,
++          h,
++          f: tentativeG + h,
++          parent: current,
++        });
++      }
++    }
++
+     return [];
+   }
+ 
+-  private findNearestWalkableTile(gx: number, gy: number, domain: MovementDomain): { gx: number; gy: number } {
++  private findNearestWalkableTile(
++    gx: number,
++    gy: number,
++    domain: MovementDomain
++  ): { gx: number; gy: number } | null {
+     for (let radius = 1; radius <= 6; radius++) {
+       for (let dy = -radius; dy <= radius; dy++) {
+         for (let dx = -radius; dx <= radius; dx++) {
++          if (Math.max(Math.abs(dx), Math.abs(dy)) !== radius) continue;
+           if (this.isWalkable(gx + dx, gy + dy, domain)) {
+             return { gx: gx + dx, gy: gy + dy };
+           }
+         }
+       }
+     }
+-    return { gx, gy };
++    return null;
+   }
+ 
+   public static getSquadFormationTargets(
+     center: { gx: number; gy: number },
+     unitCount: number
+   ): { gx: number; gy: number }[] {
+-    if (unitCount <= 1) return [center];
++    const count = Number.isFinite(unitCount) ? Math.max(0, Math.floor(unitCount)) : 0;
++    if (count === 0) return [];
++    if (count === 1) return [center];
++
+     const targets: { gx: number; gy: number }[] = [center];
+     let ring = 1;
+-    while (targets.length < unitCount) {
++    while (targets.length < count) {
+       for (let dy = -ring; dy <= ring; dy++) {
+         for (let dx = -ring; dx <= ring; dx++) {
+           if (Math.abs(dx) !== ring && Math.abs(dy) !== ring) continue;
+           targets.push({ gx: center.gx + dx, gy: center.gy + dy });
+-          if (targets.length === unitCount) return targets;
++          if (targets.length === count) return targets;
+         }
+       }
+       ring++;
+--- a/src/engine/GameEngine.ts
++++ b/src/engine/GameEngine.ts
+@@ -58,6 +58,8 @@
+   public spawnUnit(configId: string, faction: FactionId, gx: number, gy: number): UnitEntity | null {
+     const cfg = CONFIG_MAP.get(configId);
+     if (!cfg) return null;
++    if (!Number.isInteger(gx) || !Number.isInteger(gy)) return null;
++    if (gx < 0 || gy < 0 || gx >= MAP_COLS || gy >= MAP_ROWS) return null;
+     const unit: UnitEntity = {
+       uid: `u_${this.uidCounter++}`,
+       configId,
+@@ -158,7 +160,13 @@
+     );
+ 
+     selected.forEach((unit, idx) => {
+-      const cfg = CONFIG_MAP.get(unit.configId)!;
++      const cfg = CONFIG_MAP.get(unit.configId);
++      if (!cfg) {
++        unit.targetUid = null;
++        unit.path = [];
++        unit.state = 'IDLE';
++        return;
++      }
+       const startGx = Math.floor(unit.x / TILE_SIZE);
+       const startGy = Math.floor(unit.y / TILE_SIZE);
+       const dest = targets[idx] || targets[0];
+@@ -175,16 +183,20 @@
+   }
+ 
+   public update(dt: number): void {
+-    if (this.monsoonCooldown > 0) this.monsoonCooldown = Math.max(0, this.monsoonCooldown - dt);
+-    if (this.monsoonFlash > 0) this.monsoonFlash = Math.max(0, this.monsoonFlash - dt * 2.2);
++    // A capped finite delta protects the simulation from invalid callers and long frame stalls.
++    const safeDt = Number.isFinite(dt) ? Math.max(0, Math.min(dt, 0.25)) : 0;
++
++    if (this.monsoonCooldown > 0) this.monsoonCooldown = Math.max(0, this.monsoonCooldown - safeDt);
++    if (this.monsoonFlash > 0) this.monsoonFlash = Math.max(0, this.monsoonFlash - safeDt * 2.2);
+ 
+     // 1. Update Production Queue
+     if (this.buildQueue) {
+       const powerFactor = this.powerConsumed > this.powerProduced ? 0.5 : 1.0;
+-      this.buildQueue.elapsed += dt * powerFactor;
++      this.buildQueue.elapsed += safeDt * powerFactor;
+       if (this.buildQueue.elapsed >= this.buildQueue.total) {
+-        const spawned = this.spawnUnit(this.buildQueue.unitId, 'COALITION', 11, 5);
+-        this.statusMessage = `${CONFIG_MAP.get(this.buildQueue.unitId)?.name} deployed!`;
++        const completedUnitId = this.buildQueue.unitId;
++        const spawned = this.spawnUnit(completedUnitId, 'COALITION', 11, 5);
++        this.statusMessage = `${CONFIG_MAP.get(completedUnitId)?.name ?? 'Unit'} deployed!`;
+         if (spawned) {
+           spawned.path = this.pathfinder.findPath({ gx: 11, gy: 5 }, { gx: 13, gy: 7 }, 'GROUND');
+         }
+@@ -193,7 +205,7 @@
+     }
+ 
+     // 2. Syndicate AI Skirmish Reinforcements
+-    this.aiWaveTimer -= dt;
++    this.aiWaveTimer -= safeDt;
+     if (this.aiWaveTimer <= 0) {
+       this.aiWaveTimer = 24;
+       const aiTank = this.spawnUnit('gajah_heavy', 'SYNDICATE', 32, 23);
+@@ -203,29 +215,37 @@
+       }
+     }
+ 
+-    // 3. Update Units (Harvester loop, Movement, Combat)
++    // 3. Update units with known configs; discard invalid runtime references safely.
++    const configuredUnits: UnitEntity[] = [];
+     for (const unit of this.units) {
+-      const cfg = CONFIG_MAP.get(unit.configId)!;
+-      if (unit.cooldown > 0) unit.cooldown -= dt;
++      const cfg = CONFIG_MAP.get(unit.configId);
++      if (!cfg) {
++        this.selectedUids.delete(unit.uid);
++        continue;
++      }
++      configuredUnits.push(unit);
++      if (!Number.isFinite(unit.hp) || unit.hp <= 0) continue;
++      if (!Number.isFinite(unit.cooldown)) unit.cooldown = 0;
++      if (unit.cooldown > 0) unit.cooldown = Math.max(0, unit.cooldown - safeDt);
+ 
+       if (cfg.isHarvester) {
+-        this.updateHarvester(unit, cfg, dt);
++        this.updateHarvester(unit, cfg, safeDt);
+       } else {
+-        this.updateCombatUnit(unit, cfg, dt);
++        this.updateCombatUnit(unit, cfg, safeDt);
+       }
+     }
+ 
+     // 4. Clean up destroyed units & expired beam FX
+-    this.units = this.units.filter((u) => {
+-      if (u.hp <= 0) {
+-        this.selectedUids.delete(u.uid);
++    this.units = configuredUnits.filter((unit) => {
++      if (!Number.isFinite(unit.hp) || unit.hp <= 0) {
++        this.selectedUids.delete(unit.uid);
+         return false;
+       }
+       return true;
+     });
+-    this.beams = this.beams.filter((b) => {
+-      b.ttl -= dt;
+-      return b.ttl > 0;
++    this.beams = this.beams.filter((beam) => {
++      beam.ttl -= safeDt;
++      return beam.ttl > 0;
+     });
+   }
+ 
+@@ -259,16 +279,19 @@
+   private updateCombatUnit(unit: UnitEntity, cfg: UnitConfig, dt: number): void {
+     // Acquire nearest enemy within sightRange
+     let target = unit.targetUid ? this.units.find((u) => u.uid === unit.targetUid) || null : null;
++    if (target && (target.faction === unit.faction || target.hp <= 0)) target = null;
+     if (!target) {
++      unit.targetUid = null;
+       let bestDist = cfg.sightRange * TILE_SIZE;
+       for (const other of this.units) {
+-        if (other.faction === unit.faction) continue;
++        if (other.faction === unit.faction || other.hp <= 0) continue;
+         const d = Math.hypot(other.x - unit.x, other.y - unit.y);
+         if (d < bestDist) {
+           bestDist = d;
+           target = other;
+         }
+       }
++      if (target) unit.targetUid = target.uid;
+     }
+ 
+     if (target) {
+--- a/src/renderers/WorldRenderer.ts
++++ b/src/renderers/WorldRenderer.ts
+@@ -72,7 +72,8 @@
+ 
+     // 3. Render Units
+     for (const u of engine.units) {
+-      const cfg = CONFIG_BY_ID.get(u.configId)!;
++      const cfg = CONFIG_BY_ID.get(u.configId);
++      if (!cfg) continue;
+       const selected = engine.selectedUids.has(u.uid);
+ 
+       if (selected) {
+@@ -107,7 +108,9 @@
+       ctx.restore();
+ 
+       // Health bar
+-      const hpRatio = Math.max(0, u.hp / cfg.maxHp);
++      const hpRatio = cfg.maxHp > 0 && Number.isFinite(u.hp)
++        ? Math.max(0, Math.min(1, u.hp / cfg.maxHp))
++        : 0;
+       ctx.fillStyle = '#0f172a';
+       ctx.fillRect(u.x - 12, u.y - 16, 24, 3);
+       ctx.fillStyle = hpRatio > 0.5 ? '#22c55e' : '#ef4444';
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -6,6 +6,8 @@
+ import { HudSnapshot } from './types/rts';
+ 
+ const COALITION_UNITS = UNIT_CONFIGS.filter((u) => u.faction === 'COALITION');
++const SIMULATION_STEP_SEC = 1 / 60;
++const MAX_FRAME_DELTA_SEC = 0.25;
+ 
+ export default function App() {
+   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+@@ -23,14 +25,19 @@
+   useEffect(() => {
+     let animId = 0;
+     let lastTime = performance.now();
++    let accumulator = 0;
+     let hudTimer = 0;
+ 
+     const loop = (now: number) => {
+-      const dt = Math.min(0.05, (now - lastTime) / 1000);
++      const frameDelta = Math.max(0, Math.min((now - lastTime) / 1000, MAX_FRAME_DELTA_SEC));
+       lastTime = now;
++      accumulator = Math.min(accumulator + frameDelta, MAX_FRAME_DELTA_SEC);
+ 
+       const engine = engineRef.current!;
+-      engine.update(dt);
++      while (accumulator >= SIMULATION_STEP_SEC) {
++        engine.update(SIMULATION_STEP_SEC);
++        accumulator -= SIMULATION_STEP_SEC;
++      }
+ 
+       const ctx = canvasRef.current?.getContext('2d');
+       if (ctx) {
+@@ -42,9 +49,9 @@
+         rendererRef.current.renderMinimap(miniCtx, engine);
+       }
+ 
+-      hudTimer += dt;
++      hudTimer += frameDelta;
+       if (hudTimer >= 0.1) {
+-        hudTimer = 0;
++        hudTimer %= 0.1;
+         setHud(engine.getHudSnapshot());
+       }
+ 
+--- a/src/components/TacticalSidebar.tsx
++++ b/src/components/TacticalSidebar.tsx
+@@ -33,7 +33,7 @@
+       <div className="p-2.5 bg-slate-950 border-b border-slate-700 flex items-center justify-between">
+         <span className="text-xs text-slate-400">CREDITS (RM)</span>
+         <span className="text-lg font-bold text-amber-400 tracking-wider">
+-          ${Math.floor(credits).toLocaleString()}
++          RM {Math.floor(credits).toLocaleString()}
+         </span>
+       </div>
+ 
+@@ -84,7 +84,7 @@
+                       className="w-full h-14 object-cover block"
+                     />
+                     <span className="absolute top-0.5 right-0.5 bg-black/80 text-amber-300 text-[10px] px-1">
+-                      ${unit.cost}
++                      RM {unit.cost.toLocaleString()}
+                     </span>
+                     {activeBuild && (
+                       <div

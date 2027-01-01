@@ -1,0 +1,23 @@
+Engine subset strict TypeScript check: PASS
+Files checked: src/types/rts.ts, src/data/maps/lembahKlang.ts, src/engine/Pathfinding.ts, src/engine/GameEngine.ts, src/renderers/WorldRenderer.ts
+Flags: --noEmit --strict --target ES2020 --module ESNext --moduleResolution bundler --resolveJsonModule --allowSyntheticDefaultImports
+
+Runtime smoke tests: PASS
+- ground route along highway
+- ground movement blocked by an unbridged river wall
+- amphibious and air movement domains
+- occupied-tile rules
+- invalid start coordinate
+- zero-sized squad formation request
+- GameEngine construction and initial unit count
+- invalid spawn coordinates
+- NaN and oversized simulation delta handling
+- finite unit position/health after updates
+
+TSX syntax transpilation: PASS
+- src/App.tsx
+- src/components/TacticalSidebar.tsx
+
+Note: This is not a complete Vite build. The supplied export does not include the full project configuration, dependency installation, or all repository files/assets.
+
+Unified patch application check: PASS — all five modified files match and patch cleanly against the corresponding source-export sections.
